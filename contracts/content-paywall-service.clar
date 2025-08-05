@@ -1,22 +1,21 @@
 ;; ===================================================================
-;; CONTENT PAYWALL SYSTEM
+;; CONTENT PAYWALL SYSTEM (COMBINED CONTRACTS)
 ;; A production-ready pay-per-article and subscription system
 ;; ===================================================================
 
+;; Global contract owner (shared between both contract sections)
+(define-constant CONTRACT-OWNER tx-sender)
+
 ;; ===========================================
 ;; CONTRACT 1: CONTENT MANAGER
-;; File: contracts/content-manager.clar
 ;; ===========================================
 
-;; Error constants
+;; Error constants for content manager
 (define-constant ERR-NOT-AUTHORIZED (err u100))
 (define-constant ERR-CONTENT-NOT-FOUND (err u101))
 (define-constant ERR-INVALID-PRICE (err u102))
 (define-constant ERR-CONTENT-EXISTS (err u103))
 (define-constant ERR-INVALID-PREVIEW-LENGTH (err u104))
-
-;; Contract owner
-(define-constant CONTRACT-OWNER tx-sender)
 
 ;; Content structure
 (define-map content-registry
@@ -98,10 +97,9 @@
   )
 )
 
-;; Grant access (called by payment contract - using contract-caller for security)
+;; Grant access (called by payment functions)
 (define-public (grant-access (user principal) (content-id uint) (access-type (string-ascii 20)))
   (begin
-    ;; Allow the payment manager contract to grant access
     (map-set user-content-access
       { user: user, content-id: content-id }
       { accessed-at: stacks-block-height, access-type: access-type }
@@ -110,7 +108,7 @@
   )
 )
 
-;; Read-only functions
+;; Content manager read-only functions
 (define-read-only (get-content-info (content-id uint))
   (map-get? content-registry { content-id: content-id })
 )
@@ -143,13 +141,10 @@
 
 ;; ===========================================
 ;; CONTRACT 2: PAYMENT MANAGER
-;; File: contracts/payment-manager.clar
 ;; ===========================================
 
-;; Error constants
-(define-constant ERR-NOT-AUTHORIZED (err u200))
+;; Error constants for payment manager
 (define-constant ERR-INSUFFICIENT-PAYMENT (err u201))
-(define-constant ERR-CONTENT-NOT-FOUND (err u202))
 (define-constant ERR-ALREADY-HAS-ACCESS (err u203))
 (define-constant ERR-SUBSCRIPTION-NOT-FOUND (err u204))
 (define-constant ERR-SUBSCRIPTION-EXPIRED (err u205))
@@ -157,17 +152,7 @@
 (define-constant ERR-TRANSFER-FAILED (err u207))
 (define-constant ERR-CONTENT-INACTIVE (err u208))
 
-;; Contract owner
-(define-constant CONTRACT-OWNER tx-sender)
-
-;; Content manager contract trait
-(define-trait content-manager-trait
-  (
-    (get-content-info (uint) (response (optional {title: (string-ascii 256), author: principal, price-per-view: uint, preview: (string-utf8 500), content-hash: (buff 32), created-at: uint, is-active: bool}) uint))
-    (has-access (principal uint) (response bool uint))
-    (grant-access (principal uint (string-ascii 20)) (response bool uint))
-  )
-)
+;; Since we're combining contracts, we don't need the trait - we can call functions directly
 
 ;; Subscription types and pricing (in microSTX)
 (define-constant MONTHLY-SUBSCRIPTION-PRICE u1000000) ;; 1 STX
@@ -197,17 +182,17 @@
 (define-data-var subscription-revenue uint u0)
 (define-data-var article-revenue uint u0)
 
-;; Pay-per-article purchase
-(define-public (purchase-article (content-id uint) (content-manager-contract <content-manager-trait>))
+;; Pay-per-article purchase (simplified since we're in the same contract)
+(define-public (purchase-article (content-id uint))
   (let (
-    (content-info (unwrap! (contract-call? content-manager-contract get-content-info content-id) ERR-CONTENT-NOT-FOUND))
+    (content-info (unwrap! (get-content-info content-id) ERR-CONTENT-NOT-FOUND))
     (price (get price-per-view content-info))
   )
     ;; Verify content is active
     (asserts! (get is-active content-info) ERR-CONTENT-INACTIVE)
 
     ;; Check if user already has access (either by purchase or subscription)
-    (asserts! (not (unwrap-panic (or-content-access tx-sender content-id content-manager-contract))) ERR-ALREADY-HAS-ACCESS)
+    (asserts! (not (check-user-access tx-sender content-id)) ERR-ALREADY-HAS-ACCESS)
 
     ;; Transfer payment to content author
     (match (stx-transfer? price tx-sender (get author content-info))
@@ -219,7 +204,7 @@
         )
 
         ;; Grant access
-        (try! (contract-call? content-manager-contract grant-access tx-sender content-id "purchase"))
+        (unwrap-panic (grant-access tx-sender content-id "purchase"))
 
         ;; Update revenue tracking
         (var-set total-revenue (+ (var-get total-revenue) price))
@@ -320,14 +305,14 @@
   )
 )
 
-;; Helper function to check content access with trait
-(define-private (or-content-access (user principal) (content-id uint) (content-manager-contract <content-manager-trait>))
-  (ok (or
+;; Helper function to check content access - simplified for same contract
+(define-private (check-user-access (user principal) (content-id uint))
+  (or
     ;; Direct purchase access
-    (unwrap-panic (contract-call? content-manager-contract has-access user content-id))
+    (has-access user content-id)
     ;; Subscription access
     (has-valid-subscription user)
-  ))
+  )
 )
 
 ;; Check if user has valid subscription
@@ -348,7 +333,7 @@
 
 (define-read-only (check-subscription-status (user principal))
   (match (map-get? user-subscriptions { user: user })
-    subscription {
+    subscription (some {
       subscription-type: (get subscription-type subscription),
       expires-at: (get expires-at subscription),
       blocks-remaining: (if (> (get expires-at subscription) stacks-block-height)
@@ -356,13 +341,23 @@
                          u0),
       is-active: (and (get is-active subscription)
                      (> (get expires-at subscription) stacks-block-height))
-    }
+    })
     none
   )
 )
 
-(define-read-only (can-access-content (user principal) (content-id uint) (content-manager-contract <content-manager-trait>))
-  (unwrap-panic (or-content-access user content-id content-manager-contract))
+;; Read-only function to check if user can access content
+(define-read-only (can-access-content (user principal) (content-id uint))
+  (or
+    ;; Direct purchase access
+    (has-access user content-id)
+    ;; Subscription access
+    (has-valid-subscription-for-user user)
+  )
+)
+
+(define-read-only (has-valid-subscription-for-user (user principal))
+  (has-valid-subscription user)
 )
 
 (define-read-only (get-payment-info (user principal) (content-id uint))
